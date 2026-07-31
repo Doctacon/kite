@@ -10,8 +10,11 @@ def apply_payload(namespace: str = "github-doctacon-buoy-v1") -> dict[str, objec
         "receipt_schema_version": 1,
         "command": "apply",
         "approved": True,
+        "dry_run": False,
         "content_applied": True,
         "state_updated": True,
+        "artifact_verified": True,
+        "delete_stale": True,
         "namespace": namespace,
         "region": "gcp-us-central1",
         "source_kind": "github_repo",
@@ -37,6 +40,7 @@ def apply_payload(namespace: str = "github-doctacon-buoy-v1") -> dict[str, objec
         "vector_dimensions": 384,
         "rows_upserted": 20,
         "rows_deleted": 2,
+        "stale_rows_retained": 0,
         "ranking": {
             "ranking_mode": "file",
             "ranking_profile": "repo_code",
@@ -101,6 +105,57 @@ class ContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "credentials"):
             IndexReceipt.from_buoy_apply(
                 credentialed, connection_id="primary-turbopuffer"
+            )
+
+        for parameter in (
+            "api_key",
+            "apiKey",
+            "accessToken",
+            "providerToken",
+            "X-Amz-Signature",
+        ):
+            query_credential = apply_payload()
+            query_credential["source"] = {
+                **query_credential["source"],
+                "uri": f"https://github.com/Doctacon/buoy?{parameter}=SUPERSECRET",
+            }
+            with self.subTest(parameter=parameter), self.assertRaisesRegex(
+                ContractError, "credential"
+            ):
+                IndexReceipt.from_buoy_apply(
+                    query_credential, connection_id="primary-turbopuffer"
+                )
+
+        for field in (
+            "provider_token",
+            "session_id",
+            "authorization_header",
+            "token_value",
+            "secret_value",
+            "api_key_material",
+            "providerTokenValue",
+            "APIKeyMaterial",
+            "private_key",
+            "privateKey",
+            "private-key",
+            "bearer",
+        ):
+            secret_field = apply_payload()
+            secret_field[field] = "SUPERSECRET"
+            with self.subTest(field=field), self.assertRaisesRegex(
+                ContractError, "secret material"
+            ):
+                IndexReceipt.from_buoy_apply(
+                    secret_field, connection_id="primary-turbopuffer"
+                )
+
+        credentialed_extension = apply_payload()
+        credentialed_extension["debug_url"] = (
+            "https://user:password@example.com/debug?accessToken=SUPERSECRET"
+        )
+        with self.assertRaisesRegex(ContractError, "credentials"):
+            IndexReceipt.from_buoy_apply(
+                credentialed_extension, connection_id="primary-turbopuffer"
             )
 
         bad_hash = apply_payload()

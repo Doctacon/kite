@@ -8,32 +8,55 @@ import json
 import re
 from typing import Iterable
 
-from kite_context.models import ContractError
+from kite_context.models import ContractError, validate_non_secret_locator
 
 
 _HASH = re.compile(r"[0-9a-f]{64}")
 
 
-@dataclass(frozen=True, order=True)
+@dataclass(frozen=True)
 class EvidenceRef:
-    connection_id: str
-    region: str
-    namespace: str
     row_id: str
-    apply_id: str
-    artifact_hash: str
     content_hash: str
     source_uri: str
+    connection_id: str | None = None
+    region: str | None = None
+    namespace: str | None = None
+    apply_id: str | None = None
+    artifact_hash: str | None = None
 
     def __post_init__(self) -> None:
-        for name, value in asdict(self).items():
+        for name in ("row_id", "content_hash", "source_uri"):
+            value = getattr(self, name)
             if not isinstance(value, str) or not value.strip():
                 raise ContractError(f"evidence {name} must be a non-empty string")
-        for name in ("artifact_hash", "content_hash"):
-            if _HASH.fullmatch(getattr(self, name)) is None:
+        object.__setattr__(
+            self,
+            "source_uri",
+            validate_non_secret_locator(self.source_uri, "evidence source_uri"),
+        )
+        projected = (
+            self.connection_id,
+            self.region,
+            self.namespace,
+            self.apply_id,
+            self.artifact_hash,
+        )
+        if any(value is not None for value in projected) and not all(
+            isinstance(value, str) and value.strip() for value in projected
+        ):
+            raise ContractError(
+                "projected evidence requires connection, region, namespace, apply, and artifact"
+            )
+        for name in ("content_hash",):
+            if _HASH.fullmatch(str(getattr(self, name))) is None:
                 raise ContractError(
                     f"evidence {name} must be 64 lowercase hexadecimal characters"
                 )
+        if self.artifact_hash is not None and _HASH.fullmatch(self.artifact_hash) is None:
+            raise ContractError(
+                "evidence artifact_hash must be 64 lowercase hexadecimal characters"
+            )
 
 
 @dataclass(frozen=True)
@@ -44,7 +67,8 @@ class EvidenceSnapshot:
     @classmethod
     def create(cls, evidence: Iterable[EvidenceRef]) -> "EvidenceSnapshot":
         """Freeze already verified content identities into one deterministic set."""
-        ordered = tuple(sorted(set(evidence)))
+        unique = {json.dumps(asdict(item), sort_keys=True): item for item in evidence}
+        ordered = tuple(unique[key] for key in sorted(unique))
         if not ordered:
             raise ContractError("an evidence snapshot requires at least one reference")
         canonical = json.dumps(

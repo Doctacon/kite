@@ -7,17 +7,87 @@ import hashlib
 import json
 import re
 from typing import Any, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 
 class ContractError(ValueError):
     """Raised when external state does not satisfy a Kite contract."""
 
 
+_SENSITIVE_LOCATOR_KEY = re.compile(
+    r"(?:^|[_-])(?:api[_-]?key|access[_-]?key|private[_-]?key|auth|"
+    r"authorization|bearer|credential|password|secret|session|signature|sig|"
+    r"token|sas)(?:$|[_-])",
+    re.IGNORECASE,
+)
+
+
+def sensitive_field_name(value: object) -> bool:
+    """Return whether a snake, kebab, or camel-case key implies secret material."""
+
+    key = str(value)
+    normalized = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", key)
+    normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", normalized)
+    normalized = normalized.casefold().replace("-", "_")
+    return _SENSITIVE_LOCATOR_KEY.search(normalized) is not None
+
+
+def reject_sensitive_payload_fields(value: object, path: str = "payload") -> None:
+    """Reject unknown fields whose names imply that raw secret material is present."""
+
+    if isinstance(value, Mapping):
+        for raw_key, child in value.items():
+            key = str(raw_key)
+            if sensitive_field_name(key):
+                raise ContractError(f"{path}.{key} may contain secret material")
+            reject_sensitive_payload_fields(child, f"{path}.{key}")
+    elif isinstance(value, (list, tuple)):
+        for index, child in enumerate(value):
+            reject_sensitive_payload_fields(child, f"{path}[{index}]")
+    elif isinstance(value, str) and urlsplit(value).scheme:
+        _reject_locator_credentials(value, path)
+
+
+def _reject_locator_credentials(uri: str, name: str, *, _depth: int = 0) -> None:
+    if _depth > 4:
+        raise ContractError(f"{name} contains excessively nested locators")
+    parsed = urlsplit(uri)
+    if parsed.username is not None or parsed.password is not None:
+        raise ContractError(f"{name} must not contain credentials")
+    for component in (parsed.query, parsed.fragment):
+        decoded = unquote(component)
+        pairs = parse_qsl(decoded, keep_blank_values=True)
+        candidate_keys = [key for key, _ in pairs]
+        if decoded and not pairs:
+            candidate_keys.append(decoded.split("=", 1)[0])
+        if any(sensitive_field_name(key) for key in candidate_keys):
+            raise ContractError(f"{name} must not contain credential parameters")
+        nested_values = [value for _key, value in pairs]
+        if urlsplit(decoded).scheme:
+            nested_values.append(decoded)
+        for nested in nested_values:
+            candidate = unquote(nested)
+            if candidate != uri and urlsplit(candidate).scheme:
+                _reject_locator_credentials(candidate, name, _depth=_depth + 1)
+    nested_path = unquote(parsed.path)
+    if "://" in nested_path and urlsplit(nested_path).scheme:
+        _reject_locator_credentials(nested_path, name, _depth=_depth + 1)
+
+
 def _required_text(value: object, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ContractError(f"{name} must be a non-empty string")
     return value.strip()
+
+
+def validate_non_secret_locator(value: object, name: str) -> str:
+    """Validate an absolute locator whose userinfo/query/fragment carry no credentials."""
+
+    text = _required_text(value, name)
+    if not urlsplit(text).scheme:
+        raise ContractError(f"{name} must be an absolute, non-secret locator")
+    _reject_locator_credentials(text, name)
+    return text
 
 
 def _required_int(value: object, name: str, *, minimum: int = 0) -> int:
@@ -101,7 +171,8 @@ class IndexLocator:
         _required_text(self.namespace, "namespace")
 
 
-def _canonical_source(source: object, *, projected_kind: str) -> str:
+def canonical_buoy_source(source: object, *, projected_kind: str) -> str:
+    """Validate and canonicalize the explicit source in a Buoy receipt contract."""
     if not isinstance(source, Mapping):
         raise ContractError("source must be an object")
     required = {"kind", "uri", "title", "attributes"}
@@ -125,8 +196,7 @@ def _canonical_source(source: object, *, projected_kind: str) -> str:
         raise ContractError("source.kind contradicts source_kind")
     uri = str(source["uri"])
     parsed = urlsplit(uri)
-    if parsed.username is not None or parsed.password is not None:
-        raise ContractError("source.uri must not contain credentials")
+    _reject_locator_credentials(uri, "source.uri")
     attributes = source["attributes"]
     assert isinstance(attributes, Mapping)
     if kind == "website":
@@ -199,6 +269,7 @@ class IndexReceipt:
     ranking: RankingContract
     rows_upserted: int
     rows_deleted: int
+    stale_rows_retained: int
 
     @classmethod
     def from_buoy_apply(
@@ -207,6 +278,7 @@ class IndexReceipt:
         *,
         connection_id: str,
     ) -> "IndexReceipt":
+        reject_sensitive_payload_fields(payload, "receipt")
         if payload.get("receipt_schema_version") != 1:
             raise ContractError("unsupported or missing Buoy receipt_schema_version")
         if payload.get("command") != "apply" or payload.get("approved") is not True:
@@ -215,8 +287,14 @@ class IndexReceipt:
             raise ContractError("the Buoy apply receipt must prove local state was updated")
         if payload.get("content_applied") is not True:
             raise ContractError("the Buoy apply receipt must prove content was applied")
+        if payload.get("dry_run") is not False:
+            raise ContractError("a Kite receipt cannot come from a dry run")
+        if payload.get("artifact_verified") is not True:
+            raise ContractError("the Buoy apply receipt must prove the artifact was verified")
+        if type(payload.get("delete_stale")) is not bool:
+            raise ContractError("the Buoy apply receipt must declare delete_stale")
         source_kind = _required_text(payload.get("source_kind"), "source_kind")
-        source_document = _canonical_source(
+        source_document = canonical_buoy_source(
             payload.get("source"), projected_kind=source_kind
         )
         ranking = payload.get("ranking")
@@ -247,6 +325,9 @@ class IndexReceipt:
             ranking=RankingContract.from_mapping(ranking),
             rows_upserted=_required_int(payload.get("rows_upserted"), "rows_upserted"),
             rows_deleted=_required_int(payload.get("rows_deleted"), "rows_deleted"),
+            stale_rows_retained=_required_int(
+                payload.get("stale_rows_retained"), "stale_rows_retained"
+            ),
         )
 
     @property
@@ -293,6 +374,7 @@ class IndexReceipt:
             "ranking": self.ranking.to_dict(),
             "rows_upserted": self.rows_upserted,
             "rows_deleted": self.rows_deleted,
+            "stale_rows_retained": self.stale_rows_retained,
         }
 
 
